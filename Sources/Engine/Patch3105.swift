@@ -240,25 +240,53 @@ enum PatchApplier {
     static let backupDirName = ".pedinhios_patch"
     static let manifestName = "manifest.json"
 
-    private static func backupDir(_ container: String) -> URL {
-        URL(fileURLWithPath: container).appendingPathComponent(backupDirName, isDirectory: true)
+    // Chỉ cho phép thao tác trong Documents của chính ứng dụng.
+    private static func allowedRoot() -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .standardizedFileURL
     }
 
-    private static func manifestURL(_ container: String) -> URL {
+    private static func validatedContainer(_ container: String) -> URL? {
+        let root = allowedRoot()
+        let candidate = URL(fileURLWithPath: container, isDirectory: true).standardizedFileURL
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        guard candidate.path == root.path || candidate.path.hasPrefix(rootPath) else { return nil }
+        return candidate
+    }
+
+    private static func safeDestination(container: URL, relativePath: String) -> URL? {
+        guard !relativePath.isEmpty,
+              !relativePath.hasPrefix("/"),
+              !relativePath.contains("\\") else { return nil }
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.allSatisfy({ $0 != "." && $0 != ".." && !$0.isEmpty }) else { return nil }
+        let dest = parts.reduce(container) { $0.appendingPathComponent(String($1)) }.standardizedFileURL
+        let base = container.path.hasSuffix("/") ? container.path : container.path + "/"
+        guard dest.path.hasPrefix(base) else { return nil }
+        return dest
+    }
+
+    private static func backupDir(_ container: URL) -> URL {
+        container.appendingPathComponent(backupDirName, isDirectory: true)
+    }
+
+    private static func manifestURL(_ container: URL) -> URL {
         backupDir(container).appendingPathComponent(manifestName)
     }
 
     static func manifest(container: String) -> [PatchManifestEntry] {
-        guard let data = try? Data(contentsOf: manifestURL(container)),
+        guard let safe = validatedContainer(container),
+              let data = try? Data(contentsOf: manifestURL(safe)),
               let list = try? JSONDecoder().decode([PatchManifestEntry].self, from: data) else { return [] }
         return list
     }
 
-    private static func save(_ list: [PatchManifestEntry], container: String) {
+    private static func save(_ list: [PatchManifestEntry], container: URL) {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted]
         enc.dateEncodingStrategy = .iso8601
         if let data = try? enc.encode(list) {
+            try? FileManager.default.createDirectory(at: backupDir(container), withIntermediateDirectories: true)
             try? data.write(to: manifestURL(container), options: .atomic)
         }
     }
@@ -267,75 +295,83 @@ enum PatchApplier {
         Data(SHA256.hash(data: data)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Trạng thái: file trong container đã trùng với gói chưa.
     static func isApplied(_ pkg: PatchPackage, container: String) -> Bool {
+        guard let safe = validatedContainer(container) else { return false }
         let rules = pkg.rules
         guard !rules.isEmpty else { return false }
-        for r in rules {
-            let dest = URL(fileURLWithPath: container).appendingPathComponent(r.relativePath)
-            guard let cur = try? Data(contentsOf: dest) else { return false }
-            if sha256Hex(cur) != sha256Hex(r.data) { return false }
+        for rule in rules {
+            guard let dest = safeDestination(container: safe, relativePath: rule.relativePath),
+                  let current = try? Data(contentsOf: dest),
+                  sha256Hex(current) == sha256Hex(rule.data) else { return false }
         }
         return true
     }
 
     @discardableResult
     static func apply(_ pkg: PatchPackage, bundleID: String, container: String) throws -> Int {
+        // Không cho phép sửa container của ứng dụng/game khác.
+        guard let ownBundleID = Bundle.main.bundleIdentifier,
+              bundleID == ownBundleID,
+              let safe = validatedContainer(container) else {
+            throw Patch3105Error.noRuleForTarget
+        }
         let rules = pkg.rules(for: bundleID)
         guard !rules.isEmpty else { throw Patch3105Error.noRuleForTarget }
 
         let fm = FileManager.default
-        try? fm.createDirectory(at: backupDir(container), withIntermediateDirectories: true)
-
-        var list = manifest(container)
+        try fm.createDirectory(at: backupDir(safe), withIntermediateDirectories: true)
+        var list = manifest(container: safe.path)
         let stamp = Int(Date().timeIntervalSince1970)
 
-        for r in rules {
-            let dest = URL(fileURLWithPath: container).appendingPathComponent(r.relativePath)
+        for rule in rules {
+            guard let dest = safeDestination(container: safe, relativePath: rule.relativePath) else {
+                throw Patch3105Error.writeFailed("Đường dẫn không hợp lệ: \(rule.relativePath)")
+            }
             let parent = dest.deletingLastPathComponent()
-            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
 
-            // sao lưu bản gốc (1 lần / file / phiên)
-            if let cur = try? Data(contentsOf: dest) {
-                if !list.contains(where: { $0.relativePath == r.relativePath }) {
-                    let bName = "\(stamp)_\(r.filename).bak"
-                    let bURL = backupDir(container).appendingPathComponent(bName)
-                    try? cur.write(to: bURL, options: .atomic)
-                    list.append(PatchManifestEntry(packageName: pkg.name,
-                                                   packageID: pkg.id,
-                                                   relativePath: r.relativePath,
-                                                   appliedAt: Date(),
-                                                   backupName: bName,
-                                                   appliedSHA: sha256Hex(r.data)))
-                }
+            if let current = try? Data(contentsOf: dest),
+               !list.contains(where: { $0.relativePath == rule.relativePath }) {
+                let backupName = "\(stamp)_\(UUID().uuidString)_\(rule.filename).bak"
+                let backupURL = backupDir(safe).appendingPathComponent(backupName)
+                try current.write(to: backupURL, options: .atomic)
+                list.append(PatchManifestEntry(packageName: pkg.name,
+                                               packageID: pkg.id,
+                                               relativePath: rule.relativePath,
+                                               appliedAt: Date(),
+                                               backupName: backupName,
+                                               appliedSHA: sha256Hex(rule.data)))
             }
 
             do {
-                try r.data.write(to: dest, options: .atomic)
+                try rule.data.write(to: dest, options: .atomic)
             } catch {
-                throw Patch3105Error.writeFailed(r.filename)
+                throw Patch3105Error.writeFailed(rule.filename)
             }
         }
 
-        save(list, container: container)
+        save(list, container: safe)
         return rules.count
     }
 
-    /// Khôi phục toàn bộ file gốc đã sao lưu.
     @discardableResult
     static func restoreAll(container: String) -> Int {
+        guard let safe = validatedContainer(container) else { return 0 }
         let fm = FileManager.default
-        let list = manifest(container)
+        let list = manifest(container: safe.path)
         var count = 0
-        for e in list {
-            let src = backupDir(container).appendingPathComponent(e.backupName)
-            let dest = URL(fileURLWithPath: container).appendingPathComponent(e.relativePath)
-            if let data = try? Data(contentsOf: src) {
-                try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if (try? data.write(to: dest, options: .atomic)) != nil { count += 1 }
-            }
+        for entry in list {
+            guard let dest = safeDestination(container: safe, relativePath: entry.relativePath) else { continue }
+            let source = backupDir(safe).appendingPathComponent(entry.backupName).standardizedFileURL
+            let backupBase = backupDir(safe).path + "/"
+            guard source.path.hasPrefix(backupBase), let data = try? Data(contentsOf: source) else { continue }
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: dest, options: .atomic)
+                count += 1
+            } catch { continue }
         }
-        save([], container: container)
+        save([], container: safe)
         return count
     }
 }
