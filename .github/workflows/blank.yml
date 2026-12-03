@@ -1,36 +1,87 @@
-# This is a basic workflow to help you get started with Actions
+name: Build Aimlock Pedinhios IPA
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: read
+
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
-    runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+    name: Build unsigned iOS IPA
+    runs-on: macos-14
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Select project directory
+        id: project
+        shell: bash
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          if [ -f "project.yml" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "AimlockPedinhios/project.yml" ]; then
+            echo "dir=AimlockPedinhios" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Không tìm thấy project.yml ở thư mục gốc hoặc AimlockPedinhios/"
+            exit 1
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: xcodegen generate
+
+      - name: Build for iOS device
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project AimlockPedinhios.xcodeproj \
+            -scheme AimlockPedinhios \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/AimlockPedinhios.app"
+          test -d "$APP" || {
+            echo "::error::Không tìm thấy ứng dụng đã build tại $APP"
+            exit 1
+          }
+
+          rm -rf out AimlockPedinhios-unsigned.ipa
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          rm -rf out/Payload/AimlockPedinhios.app/_CodeSignature
+
+          # Ad-hoc sign để đóng gói; đây không phải chữ ký phân phối hợp lệ.
+          codesign --force --sign - \
+            --entitlements Sources/Resources/AimlockPedinhios.entitlements \
+            out/Payload/AimlockPedinhios.app
+
+          (cd out && /usr/bin/zip -qry ../AimlockPedinhios-unsigned.ipa Payload)
+          test -s AimlockPedinhios-unsigned.ipa
+          ls -lh AimlockPedinhios-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AimlockPedinhios-unsigned-IPA
+          path: ${{ steps.project.outputs.dir }}/AimlockPedinhios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
