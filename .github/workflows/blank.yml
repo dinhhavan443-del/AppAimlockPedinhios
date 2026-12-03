@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned iOS IPA
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
